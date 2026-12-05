@@ -2,8 +2,8 @@ name: snapshot
 
 # 2026-12-05 迁仓（用户拍板）：本工作流=hz 池快照，原在 xm921016/cron-relay。
 # 迁移原因：采集与 relay 同仓共享 20 个并发名额，relay 一占满采集就被推后数小时。
-# 独立仓有独立 20 名额预算：plan 即起即等（等 relay 结束+09:30 门闩逻辑不变），
-# 门闩一到立刻开采，不再被 relay 挤到排队。
+# 独立仓有独立 20 名额预算：plan 只等 09:30 门闩（2026-12-05 用户拍板：不等 relay），
+# 门闩一到立刻开采，与 relay 是否在跑无关。
 # 与本仓 snapshot-dz.yml 并存：并发组含 github.workflow，两池互不挤占。
 # 旧仓 xm921016/cron-relay 的 snapshot.yml 保留作手动兜底（CF cron 不再指向它）。
 # 2026-11-09：同一工作流、同一时刻只允许一份快照在工作（事故与规则见旧仓版头注释）。
@@ -11,7 +11,7 @@ concurrency:
   group: snapshot-${{ github.workflow }}-${{ github.repository }}-${{ github.event_name }}
   cancel-in-progress: false
 
-# 采集时刻 = max(relay 全部结束, 北京 09:30 门闩)，总上限 5h50m，超时 busy=1 整片跳过。
+# 采集时刻 = 北京 09:30 门闩（2026-12-05 用户拍板：不等 relay），总上限 5h50m，超时 busy=1 整片跳过。
 # 只认 workflow_dispatch：hz CF worker cron 北京 09:30 force 主采 + 12:00 不 force 补漏。
 on:
   workflow_dispatch:
@@ -37,10 +37,6 @@ jobs:
           WORKER_URL: 'https://xx1031.xyz'
           ASSIGN_PASS: ${{ secrets.ASSIGN_PASS }}
           NB_PASS: ${{ secrets.HZ_NB_PASS }}
-          # 2026-12-05 迁仓：relay 在 xm921016/cron-relay，跨仓查询必须用 PAT
-          #（本仓 GITHUB_TOKEN 看不到别的仓的 runs）。008 PAT 只读公开仓足矣。
-          GH_API_TOKEN: ${{ secrets.GH_API_TOKEN }}
-          REPO: 'xm921016/cron-relay'
           EVENT_NAME: ${{ github.event_name }}
           ACCOUNTS_PER_SLICE: '12'
           MAX_SLICES: '40'
@@ -75,58 +71,19 @@ jobs:
               return 0
 
 
-          def relay_running():
-              """查 run.yml（relay）是否还有在排队/在跑的轮次。
-              返回 True=忙 / False=空闲；查询失败返回 None（调用方小步重试，不当作空闲）。"""
-              tok, repo = os.environ.get("GH_API_TOKEN"), os.environ.get("REPO")
-              if not (tok and repo):
-                  print("缺 GH_API_TOKEN/REPO，无法查 relay 状态")
-                  return None
-              try:
-                  req = urllib.request.Request(
-                      "https://api.github.com/repos/%s/actions/workflows/run.yml/runs?per_page=10" % repo,
-                      headers={"Authorization": "Bearer " + tok,
-                               "Accept": "application/vnd.github+json",
-                               "User-Agent": "snap-plan"})
-                  with urllib.request.urlopen(req, timeout=30) as r:
-                      d = json.loads(r.read().decode())
-                  for x in (d.get("workflow_runs") or []):
-                      if x.get("status") in ("queued", "in_progress", "waiting", "pending"):
-                          print("还有 relay 在跑/排队（#%s %s）" % (x.get("id"), x.get("status")))
-                          return True
-                  return False
-              except Exception as e:
-                  print("查 relay 状态失败（稍后重试）:", e)
-                  return None
-
-
-          # 采集时刻 = max(relay 全部结束, 北京 09:30 门闩)。总上限 5h50m，超时 busy=1。
+          # 采集时刻 = 北京 09:30 门闩（2026-12-05 用户拍板：不等 relay）。总上限 5h50m，超时 busy=1。
           now = datetime.datetime.utcnow() + datetime.timedelta(hours=8)
           spent = 0
           busy = 0
 
-          # ① 等 relay：每 10 分钟查一次，直到空闲；查询失败小步（2 分钟）重试
-          while True:
-              running = relay_running()
-              if running is False:
-                  print("relay 已全部结束（北京 %s），进入门闩判断。" % now.strftime("%H:%M"))
-                  break
-              if spent >= 21000:
-                  print("::warning::等 relay 结束已等 %d 分钟仍未结束，本轮不采，交给兜底。" % (spent // 60))
-                  busy = 1
-                  break
-              wait = min(600 if running else 120, 21000 - spent)
-              time.sleep(wait)
-              spent += wait
-              now = datetime.datetime.utcnow() + datetime.timedelta(hours=8)
 
-          # ② 门闩：等到北京 09:30
+          # 门闩：等到北京 09:30
           if not busy:
               gate = now.replace(hour=9, minute=30, second=0, microsecond=0)
               if now >= gate:
                   print("已过 09:30 门闩（北京 %s），立即采集。" % now.strftime("%H:%M"))
               else:
-                  print("relay 已结束（北京 %s），等 09:30 门闩到点再采。"
+                  print("早于 09:30 门闩（北京 %s），等到点再采。"
                         % now.strftime("%H:%M"))
               while now < gate and spent < 21000:
                   wait = max(1, min(int((gate - now).total_seconds()), 900, 21000 - spent))
