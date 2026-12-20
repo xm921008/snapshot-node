@@ -12,12 +12,17 @@ concurrency:
   cancel-in-progress: false
 
 # 采集时刻 = 北京 09:30 门闩（2026-12-05 用户拍板：不等 relay），总上限 5h50m，超时 busy=1 整片跳过。
-# 只认 workflow_dispatch：hz CF worker cron 北京 09:30 force 主采 + 12:00 不 force 补漏。
+# 只认 workflow_dispatch：hz CF worker cron 北京 09:30 force 主采 + 12:00 不 force 补漏
+# + 12:30/15:00/18:00 flat 持平补采班（2026-12-20 新增：只重采今日持平的未满档号，空班 busy=1 整片跳过）。
 on:
   workflow_dispatch:
     inputs:
       force:
         description: '忽略「今天已采过」去重，强制补采一次'
+        type: boolean
+        default: false
+      flat:
+        description: '持平补采：只重采今日已采且 rate 与昨日持平的未满档号'
         type: boolean
         default: false
 
@@ -40,6 +45,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           ACCOUNTS_PER_SLICE: '12'
           MAX_SLICES: '40'
+          FLAT: ${{ inputs.flat && '1' || '' }}
         run: |
           python3 - <<'EOF'
           import json, math, os, time, urllib.parse, urllib.request, datetime
@@ -52,23 +58,38 @@ jobs:
               return (datetime.datetime.utcnow() + datetime.timedelta(hours=8)).date().isoformat()
 
 
-          def pool_size():
+          def worker_get(path, params):
               url = (os.environ.get("WORKER_URL") or "").rstrip("/")
               pw = os.environ.get("ASSIGN_PASS") or os.environ.get("NB_PASS") or ""
               if not (url and pw):
-                  return 0
+                  return None
               try:
-                  q = urllib.parse.urlencode({"pass": pw, "day": bj_day()})
-                  req = urllib.request.Request(url + "/api/pool_stat?" + q,
+                  q = urllib.parse.urlencode(dict(params, **{"pass": pw}))
+                  req = urllib.request.Request(url + path + "?" + q,
                                                headers={"User-Agent": UA, "Accept": "application/json"})
                   with urllib.request.urlopen(req, timeout=30) as r:
-                      d = json.loads(r.read().decode())
-                  if d.get("ok") and d.get("m_pool"):
-                      return int(d["m_pool"])
-                  print("pool_stat 返回异常:", str(d)[:160])
+                      return json.loads(r.read().decode())
               except Exception as e:
-                  print("pool_stat 失败:", e)
+                  print(path, "请求失败:", e)
+                  return None
+
+
+          def pool_size():
+              d = worker_get("/api/pool_stat", {"day": bj_day()})
+              if d and d.get("ok") and d.get("m_pool"):
+                  return int(d["m_pool"])
+              if d:
+                  print("pool_stat 返回异常:", str(d)[:160])
               return 0
+
+
+          def flat_size():
+              """持平补采班目标数：worker /api/assign flat=1（今日已采+未满档+与昨日持平）。
+              拿不到目标数时返回 -1（调用方保守按全池分片处理，宁可多采不漏采）。"""
+              d = worker_get("/api/assign", {"job": 0, "jobs": 1, "flat": 1, "day": bj_day()})
+              if d and d.get("ok"):
+                  return len(d.get("accounts") or []) + len(d.get("idle") or [])
+              return -1
 
 
           # 采集时刻 = 北京 09:30 门闩（2026-12-05 用户拍板：不等 relay）。总上限 5h50m，超时 busy=1。
@@ -98,8 +119,24 @@ jobs:
 
           per = max(1, int(os.environ.get("ACCOUNTS_PER_SLICE", "12") or 12))
           hi = max(1, int(os.environ.get("MAX_SLICES", "40") or 40))
-          n = pool_size()
-          ns = max(1, min(hi, math.ceil(n / per))) if n else 1
+          # 2026-12-20：flat=1 持平补采班按持平目标数分片；目标 0 = 今天没有持平号，
+          # busy=1 整班跳过（正常空跑，不是故障）。目标数拿不到（-1）时保守按全池处理。
+          if os.environ.get("FLAT") == "1":
+              n = flat_size()
+              if n == 0:
+                  print("flat: 今天没有持平号，整班空跑跳过（busy=1）。")
+                  busy = 1
+                  ns = 1
+              elif n < 0:
+                  print("::warning::flat 目标数查询失败，保守按全池分片处理。")
+                  n = pool_size()
+                  ns = max(1, min(hi, math.ceil(n / per))) if n else 1
+              else:
+                  print("flat: 持平补采目标 %d 个号。" % n)
+                  ns = max(1, min(hi, math.ceil(n / per)))
+          else:
+              n = pool_size()
+              ns = max(1, min(hi, math.ceil(n / per))) if n else 1
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write("ns=%d\n" % ns)
               f.write("busy=%s\n" % ("1" if busy else "0"))
@@ -128,6 +165,8 @@ jobs:
       TRIGGER_EVENT: ${{ github.event_name }}
       TRIGGER_RUN_ID: ${{ github.event.workflow_run.id }}
       SNAP_FORCE: ${{ inputs.force && '1' || '' }}
+      # 2026-12-20：持平补采班（flat input）——snapshot.py 跳过整班去重 + assign flat=1 只拿持平号
+      SNAP_FLAT: ${{ inputs.flat && '1' || '' }}
       GH_REPO_SLUG: ${{ github.repository }}
       # 去重查本工作流（snapshot.yml）；GH_API_TOKEN 用 PAT（够 5000/h，GITHUB_TOKEN 本仓也行）
       GH_API_TOKEN: ${{ secrets.GH_API_TOKEN }}
