@@ -16,6 +16,10 @@ on:
         description: '忽略「今天已采过」去重，强制补采一次'
         type: boolean
         default: false
+      flat:
+        description: '持平补采：只重采今日已采且 rate 与昨日持平的未满档号'
+        type: boolean
+        default: false
 
 jobs:
   plan:
@@ -124,6 +128,8 @@ jobs:
       TRIGGER_EVENT: ${{ github.event_name }}
       TRIGGER_RUN_ID: ${{ github.event.workflow_run.id }}
       SNAP_FORCE: ${{ inputs.force && '1' || '' }}
+      # 2026-12-22：持平补采班（flat input）——snapshot.py 跳过整班去重 + assign flat=1 只拿持平号
+      SNAP_FLAT: ${{ inputs.flat && '1' || '' }}
       GH_REPO_SLUG: ${{ github.repository }}
       GH_API_TOKEN: ${{ secrets.GH_API_TOKEN }}
       SNAP_WORKFLOW: 'snapshot-dz.yml'
